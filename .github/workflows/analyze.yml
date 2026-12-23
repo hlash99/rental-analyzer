@@ -1,0 +1,53 @@
+name: analyze
+run-name: "analysis ${{ inputs.job }}"
+
+# Started by the page (or the hub). The request (address or link) arrives encrypted with the
+# dashboard key and the answer is committed encrypted, because this repo and its logs are public.
+# Each stage is its own step so the page can show real progress.
+on:
+  workflow_dispatch:
+    inputs:
+      job: {description: "Random id chosen by the page", required: true}
+      box: {description: "Encrypted request", required: true}
+
+permissions:
+  contents: write
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DASH_KEY: ${{ secrets.DASH_KEY }}
+      JOB: ${{ inputs.job }}
+      BOX: ${{ inputs.box }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12', cache: pip, cache-dependency-path: requirements.txt}
+      - uses: actions/cache/restore@v4
+        with:
+          path: cache
+          key: ref-${{ github.run_id }}
+          restore-keys: ref-
+      - name: Set up
+        run: pip install -q -r requirements.txt
+      - name: Find the home
+        run: python scripts/analyze.py find
+      - name: Compare with nearby sales
+        run: python scripts/analyze.py value
+      - name: Compare with nearby rentals
+        run: python scripts/analyze.py rent
+      - name: Look up costs and local rules
+        run: python scripts/analyze.py costs
+      - name: Lock and publish the result
+        if: always()
+        run: python scripts/analyze.py seal && bash scripts/publish.sh
+      - name: Keep only area-wide reference files in the cache
+        if: always()
+        run: python scripts/analyze.py prune
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: cache
+          key: ref-${{ github.run_id }}
