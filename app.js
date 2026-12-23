@@ -10,7 +10,7 @@ const MINUS = "\u2212";
 const usd = v => v == null || !isFinite(v) ? "–" : (v < -0.5 ? MINUS : "") + "$" + Math.round(Math.abs(v)).toLocaleString("en-US");
 const big = v => { if (v == null || !isFinite(v)) return "–"; const a = Math.abs(v), s = v < 0 ? MINUS : "";
   return s + "$" + (a >= 1e6 ? (a / 1e6).toFixed(2) + "M" : a >= 1e4 ? Math.round(a / 1e3) + "K" : Math.round(a).toLocaleString("en-US")); };
-const r10 = v => usd(Math.round(v / 10) * 10);
+const r10 = v => usd(Math.round(v / 5) * 5);
 const pct = (v, d = 1) => v == null || !isFinite(v) ? "–" : (v < -5e-5 ? MINUS : "") + (Math.abs(v) * 100).toFixed(d) + "%";
 const day = s => s ? new Date(s.length === 10 ? s + "T12:00" : s).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }) : "";
 /* ---------- the lock: same key and format as /gate.js ---------- */
@@ -53,7 +53,7 @@ let tick = null;
 function progress(job, steps) {
   const p = $("prog"); p.hidden = false; p.className = "card";
   let now = STAGES.findIndex(s => steps[s[0]] !== "completed"); if (now < 0) now = STAGES.length;
-  p.innerHTML = `<h3>Analyzing ${esc(job.text.length > 70 ? job.text.slice(0, 70) + "…" : job.text)}</h3><p class="sub"><span id="el"></span> elapsed. Usually one to three minutes; you can leave this page and come back.</p>
+  p.innerHTML = `<h3>Analyzing ${esc(job.text.length > 70 ? job.text.slice(0, 70) + "…" : job.text)}</h3><p class="sub"><span id="el"></span> elapsed. Usually about a minute; you can leave this page and come back.</p>
     <ul class="steps">${STAGES.map((s, i) => `<li class="${i < now ? "done" : i === now ? "now" : ""}"><i>${i < now ? "✓" : ""}</i>${s[1]}</li>`).join("")}</ul>`;
   const t = () => { const e = $("el"); if (e) { const s = Math.round((Date.now() - job.at) / 1000); e.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; } };
   clearInterval(tick); t(); tick = setInterval(t, 1000);
@@ -117,11 +117,12 @@ function show(st) {
   cur = st;
   o = { price: Deal.startPrice(st), downPct: .25, holdYears: 10, aduOn: true, rent: null };
   const base = Deal.inputs(st, o);
-  Object.assign(o, { rate: base.rate, mgmtPct: base.mgmtPct, vacancyPct: base.vacancyPct, appreciation: base.appreciation, rentGrowth: base.rentGrowth });
+  Object.assign(o, { rate: base.rate, mgmtPct: base.mgmtPct, vacancyPct: base.vacancyPct, appreciation: base.appreciation, rentGrowth: base.rentGrowth, upkeep0: (base.maintenanceAnnual + base.capexAnnual) / 12 });
+  o.upkeep = o.upkeep0; o.m0 = base.maintenanceAnnual; o.x0 = base.capexAnnual;
   const s = st.subject, v = st.value, a = s.adu || {}, on = Deal.listed(st);
   const facts = [TYPE[s.type] || "Home", s.units > 1 ? s.units + " units" : "", s.beds ? +s.beds + " bd" : "", s.baths ? +s.baths + " ba" : "", s.sqft ? Math.round(s.sqft).toLocaleString() + " sq ft" : "",
     s.lot ? Math.round(s.lot).toLocaleString() + " sq ft lot" : "", s.year_built ? "built " + Math.round(s.year_built) : ""].filter(Boolean).join(" · ");
-  const aduText = { existing: `ADU counted${a.sqft ? `: ${Math.round(a.sqft)} sq ft` : ""}${a.permitted === false ? ", not permitted" : a.permitted ? ", permitted" : ""}`, potential: "Room for an ADU, none built", unclear: "Possible second unit, not counted" }[a.status];
+  const aduText = { existing: `ADU counted${a.sqft ? `: ${Math.round(a.sqft)} sq ft` : ""}${a.permitted === false ? ", not permitted" : a.permitted ? ", permitted" : ""}`, potential: "Room for an ADU, none built", unclear: "Possible second unit, not counted" }[st.units.some(u => u.type === "multi") ? "" : a.status];
   const link = (s.source_urls || []).map(safeUrl).filter(Boolean)[0], img = safeUrl((s.photos || [])[0]);
   $("out").innerHTML = `
   <section class="home">${img ? `<img alt="Photo of the home" src="${img}">` : ""}<div style="min-width:0"><h2>${esc(s.address)}</h2><div class="muted" style="font-size:13.5px;margin-top:3px">${esc(facts)}</div>
@@ -176,10 +177,10 @@ function controls() {
   const p0 = Deal.startPrice(cur), rents = () => Deal.rents(cur, o.aduOn).reduce((a, u) => a + u.rent, 0), r0 = rents();
   const C = [["price", "Purchase price", p0 * .5, p0 * 1.3, 1000, usd], ["rent", "Total monthly rent", r0 * .6, r0 * 1.4, 25, usd], ["downPct", "Down payment", .1, 1, .05, v => v >= .999 ? "All cash" : pct(v, 0)],
     ["rate", "Mortgage rate", .03, .1, .00125, v => pct(v, 2)], ["holdYears", "Years you keep it", 1, 30, 1, v => v], ["appreciation", "Home price growth a year", -.02, .07, .0025, v => pct(v, 2)],
-    ["rentGrowth", "Rent growth a year", 0, .06, .0025, v => pct(v, 2)], ["vacancyPct", "Time empty", 0, .15, .005, pct]];
+    ["rentGrowth", "Rent growth a year", 0, .06, .0025, v => pct(v, 2)], ["vacancyPct", "Time empty", 0, .15, .005, pct], ["upkeep", "Upkeep and repair fund, a month", 0, o.upkeep0 * 2.5, 25, usd]];
   $("ctl").innerHTML = C.map(([k, l, a, b, st]) => `<label><span class="t">${l}<b id="v_${k}"></b></span><input type="range" id="c_${k}" min="${a}" max="${b}" step="${st}"></label>`).join("") +
     `<div><span class="muted" style="font-size:12.5px">Property manager</span><br><span class="seg" id="sg_m"><button data-v="1">Hire one</button><button data-v="0">Self-manage</button></span></div>` +
-    (Deal.hasAdu(cur) && cur.rent_whole ? `<div><span class="muted" style="font-size:12.5px">ADU</span><br><span class="seg" id="sg_a"><button data-v="1">Rent it out</button><button data-v="0">Don't count it</button></span></div>` : "");
+    (Deal.hasAdu(cur) && cur.rent_whole ? `<div><span class="muted" style="font-size:12.5px">ADU</span><br><span class="seg" id="sg_a"><button data-v="1">Rent it out</button><button data-v="0">One tenant for all</button></span></div>` : "");
   const mg = o.mgmtPct;
   const sync = () => { C.forEach(([k, , , , , f]) => { const v = k === "rent" ? (o.rent || rents()) : o[k]; $("c_" + k).value = v; $("v_" + k).textContent = f(v); });
     [["sg_m", o.mgmtPct > 0], ["sg_a", o.aduOn]].forEach(([id, on]) => { if ($(id)) $(id).querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.v === "1") === on))); }); };
@@ -199,6 +200,7 @@ const tx = (x, y, s, a = "start", c = "") => `<text x="${x}" y="${y}" text-ancho
 const nice = (lo, hi, n) => { const st = (hi - lo) / n, p = Math.pow(10, Math.floor(Math.log10(st))), m = [1, 2, 2.5, 5, 10].find(k => k * p >= st) * p, a = []; for (let x = Math.ceil(lo / m) * m; x <= hi + m * 1e-6; x += m) a.push(Math.abs(x) < m * 1e-6 ? 0 : x); return a; };
 const bar = (x, y, w, h, r, fill, t, right) => { r = Math.min(r, h / 2, w); const d = right ? `M${x} ${y}h${w - r}q${r} 0 ${r} ${r}v${h - 2 * r}q0 ${r} ${-r} ${r}h${-(w - r)}z` : `M${x} ${y + h}v${-(h - r)}q0 ${-r} ${r} ${-r}h${w - 2 * r}q${r} 0 ${r} ${r}v${h - r}z`; return `<path d="${d}" fill="${fill}" data-t="${esc(t)}"/>`; };
 function draw() {
+  const uk = o.upkeep0 ? o.upkeep / o.upkeep0 : 1; o.maintenanceAnnual = o.m0 * uk; o.capexAnnual = o.x0 * uk;
   const st = cur, v = st.value, i = Deal.inputs(st, o), R = F.analyze(i), sc = F.scenarios(i), on = Deal.listed(st);
   const us = Deal.rents(st, o.aduOn), base = us.reduce((a, u) => a + u.rent, 0), rent = R.grossRent / 12, rg = i.ranges.rent;
   const cf = R.cashFlowMonthly, sign = x => x >= 0 ? "good" : "bad";
@@ -211,13 +213,13 @@ function draw() {
   $("line").innerHTML = `At <b>${usd(i.price)}</b> with ${o.downPct >= .999 ? "all cash" : pct(o.downPct, 0) + " down"} (${big(R.cashInvested.total)} in), this home ${cf >= 0 ? `pays you <b class="good">${r10(cf)}</b>` : `costs you <b class="bad">${r10(-cf)}</b>`} a month after every bill and a repair fund.` +
     (be.price ? ` It breaks even at <b>${big(be.price)}</b>${on ? `, ${pct(Math.abs(be.price / st.subject.list_price - 1), 0)} ${be.price < st.subject.list_price ? "below" : "above"} asking` : ""}.` : " No price makes it break even with this loan.");
   const row = (l, f) => `<tr><td>${l}</td>${["bear", "base", "bull"].map(k => `<td>${f(sc[k].result, sc[k].inputs)}</td>`).join("")}</tr>`;
-  $("cases").innerHTML = `<table><thead><tr><th></th><th>Cautious</th><th>Expected</th><th>Good</th></tr></thead><tbody>${row("Rent a month", r => r10(r.grossRent / 12))}${row("Cap rate", r => pct(r.capRate))}${row("Cash flow a month", r => `<span class="${sign(r.cashFlow)}">${r10(r.cashFlowMonthly)}</span>`)}${row("Home price growth", (r, x) => pct(x.appreciation))}${row(`Return a year, ${o.holdYears} years`, r => r.irr.levered == null ? "Loses it all" : pct(r.irr.levered))}</tbody></table>`;
+  $("cases").innerHTML = `<table class="fit"><thead><tr><th></th><th>Cautious</th><th>Expected</th><th>Good</th></tr></thead><tbody>${row("Rent a month", r => r10(r.grossRent / 12))}${row("Cap rate", r => pct(r.capRate))}${row("Cash flow a month", r => `<span class="${sign(r.cashFlow)}">${r10(r.cashFlowMonthly)}</span>`)}${row("Home price growth", (r, x) => pct(x.appreciation))}${row(`Return a year, ${o.holdYears} years`, r => r.irr.levered == null ? "Loses it all" : pct(r.irr.levered))}</tbody></table>`;
   valueChart(); rentChart(us, rent / base); fall(R); offer(i, be); wealth(i, R); goals(i);
   $("years").innerHTML = `<table><thead><tr>${["Year", "Rent", "Running costs", "Repair fund", "Loan payments", "Cash flow", "Loan left", "Home value"].map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${R.years.map(y => `<tr><td>${y.year}</td><td>${usd(y.rent)}</td><td>${usd(y.opex)}</td><td>${usd(y.capexReserve)}</td><td>${usd(y.debtService)}</td><td class="${sign(y.cashFlow)}">${usd(y.cashFlow)}</td><td>${usd(y.balance)}</td><td>${usd(y.value)}</td></tr>`).join("")}</tbody></table>`;
 }
 function valueChart() {
   const v = cur.value, s = cur.subject, on = Deal.listed(cur), W = widthOf("cVal"), rows = [["Likely price", v.value, v.low, v.high, "var(--blue)"]];
-  if (v.blend) rows.push(["Nearby sales only", v.model.value, v.model.low, v.model.high, "var(--slate)"]);
+  if (v.blend || v.capped) rows.push(["Nearby sales only", v.model.value, v.model.low, v.model.high, "var(--slate)"]);
   const all = rows.flatMap(r => [r[2], r[3]]).concat(on ? [s.list_price] : [], o.price), lo = Math.min(...all) * .97, hi = Math.max(...all) * 1.03, X = q => 8 + (q - lo) / (hi - lo) * (W - 16);
   const H = rows.length * 58 + 48; let b = "";
   nice(lo, hi, W < 420 ? 3 : 5).forEach(t => b += `<line x1="${X(t)}" x2="${X(t)}" y1="20" y2="${H - 24}" stroke="var(--grid)"/>` + tx(X(t), H - 8, big(t), "middle"));
@@ -225,12 +227,12 @@ function valueChart() {
   if (on) b += `<line x1="${X(s.list_price)}" x2="${X(s.list_price)}" y1="18" y2="${H - 24}" stroke="#eef4fc" stroke-width="1.5" stroke-dasharray="6 4"/>` + tx(X(s.list_price), 12, "Asking " + big(s.list_price), X(s.list_price) > W * .75 ? "end" : X(s.list_price) < W * .25 ? "start" : "middle", "k");
   $("cVal").innerHTML = svg(W, H, b, "Likely sale price and range");
   const m = v.market || {}, w = v.blend && v.blend.ask_weight;
-  $("valsub").textContent = `Tested on ${v.n_sales.toLocaleString()} nearby sales, the typical miss is ${pct(v.median_miss)}.` + (m.median_sale_to_ask ? ` Homes here typically close at ${pct(m.median_sale_to_ask, 0)} of asking.` : "") + (w != null ? ` The asking price carries ${pct(w, 0)} of the weight.` : "");
+  $("valsub").textContent = v.capped ? "Set by a price-restricted program, not by the market. The grey bar shows similar homes without that limit." : `Tested on ${v.n_sales.toLocaleString()} nearby sales, the typical miss is ${pct(v.median_miss)}.` + (!v.capped && m.median_sale_to_ask ? ` Homes here typically close at ${pct(m.median_sale_to_ask, 0)} of asking.` : "") + (w != null ? ` The asking price carries ${pct(w, 0)} of the weight.` : "");
 }
 function rentChart(us, k) {
-  const tot = us.reduce((a, u) => a + u.rent, 0), col = (u, j) => cur.units[j] && cur.units[j].type === "adu" && us.length > 1 ? COL.adu : ["var(--blue)", "var(--green)", "var(--orange)", "var(--slate)"][cur.subject.type === "multi" ? j % 4 : 0];
+  const tot = us.reduce((a, u) => a + u.rent, 0), col = (u, j) => cur.units[j] && cur.units[j].type === "adu" && us.length > 1 ? COL.adu : ["var(--blue)", "var(--green)", "var(--orange)", "var(--slate)"][cur.units[j] && cur.units[j].type === "multi" ? j % 4 : 0];
   let h = us.length > 1 ? `<div class="leg">${us.map((u, j) => `<span><i style="background:${col(u, j)}"></i>${esc(u.name)}</span>`).join("")}</div><div class="tall">${us.map((u, j) => `<div style="flex:${u.rent};background:${col(u, j)}" data-t="${esc(`${u.name}: ${r10(u.rent * k)} a month, ${pct(u.rent / tot, 0)}`)}">${u.rent / tot > .16 ? r10(u.rent * k) : ""}</div>`).join("")}</div>` : "";
-  h += `<div class="scroll"><table><thead><tr><th>Unit</th><th>Rent</th><th>80% range</th><th>Comps</th></tr></thead><tbody>${us.map((u, j) => { const x = us === cur.rent.units ? cur.units[j] : cur.subject; return `<tr><td>${esc(u.name)}<span class="muted"> · ${x.beds != null ? (+x.beds === 0 ? "studio" : +x.beds + " bd") + ", " : ""}${Math.round(x.sqft).toLocaleString()} sq ft</span></td><td>${r10(u.rent * k)}</td><td>${r10(u.low * k)} to ${r10(u.high * k)}</td><td>${u.n_comps}</td></tr>`; }).join("")}</tbody></table></div>`;
+  h += `<div class="scroll"><table class="fit"><thead><tr><th>Unit</th><th>Rent</th><th>80% range</th><th>Comps</th></tr></thead><tbody>${us.map((u, j) => { const x = us === cur.rent.units ? cur.units[j] : cur.subject; return `<tr><td>${esc(u.name)}<span class="muted"> · ${x.beds != null ? (+x.beds === 0 ? "studio" : +x.beds + " bd") + ", " : ""}${Math.round(x.sqft).toLocaleString()} sq ft</span></td><td>${r10(u.rent * k)}</td><td>${r10(u.low * k)} to ${r10(u.high * k)}</td><td>${u.n_comps}</td></tr>`; }).join("")}</tbody></table></div>`;
   $("cRent").innerHTML = h;
   let sub = "Expected signed rent for a new one-year lease, not the asking rent.";
   if (Deal.hasAdu(cur) && cur.rent_whole && o.aduOn) { const add = cur.rent.units.reduce((a, u) => a + u.rent, 0) - cur.rent_whole.rent; sub = `Renting the ADU separately ${add >= 0 ? "adds" : "loses"} about ${r10(Math.abs(add))} a month compared with one tenant for everything.`; }
@@ -273,7 +275,7 @@ function wealth(i, R) {
 function goals(i) {
   const ask = Deal.listed(cur) ? cur.subject.list_price : cur.value.value, w = Deal.listed(cur) ? "asking" : "the estimate";
   const G = [["Breaks even every month", { cashFlow: 0 }], ["Rent covers the loan 1.25 times", { dscr: 1.25 }], ["5% cap rate", { capRate: .05 }], ["6% cap rate", { capRate: .06 }], ["8% return a year on your cash", { irr: .08 }, { marketValue: cur.value.value }]];
-  $("goals").innerHTML = `<table><thead><tr><th>Goal</th><th>Pay at most</th><th>Compared with ${w}</th></tr></thead><tbody>${G.map(([l, t, x]) => { const s = F.solve({ ...i, ...(x || {}) }, t), d = s.price && s.price / ask - 1; return `<tr><td>${l}</td><td>${s.price ? big(s.price) : "No price works"}</td><td>${s.price ? (d >= 0 ? pct(d, 0) + " above" : pct(-d, 0) + " below") : ""}</td></tr>`; }).join("")}</tbody></table><p class="sub" style="margin:10px 0 0">The return goal assumes the home is worth ${big(cur.value.value)} whatever you pay for it.</p>`;
+  $("goals").innerHTML = `<table class="fit"><thead><tr><th>Goal</th><th>Pay at most</th><th>Compared with ${w}</th></tr></thead><tbody>${G.map(([l, t, x]) => { const s = F.solve({ ...i, ...(x || {}) }, t), d = s.price && s.price / ask - 1; return `<tr><td>${l}</td><td>${s.price ? big(s.price) : s.reason === "always_met" ? "Any price" : "No price works"}</td><td>${s.price ? (d >= 0 ? pct(d, 0) + " above" : pct(-d, 0) + " below") : ""}</td></tr>`; }).join("")}</tbody></table><p class="sub" style="margin:10px 0 0">The return goal assumes the home is worth ${big(cur.value.value)} whatever you pay for it.</p>`;
 }
 /* ---------- parts that do not change with the sliders ---------- */
 function fixed() {
@@ -291,7 +293,9 @@ function fixed() {
   const mk = R.market || {}, z = mk.zori_latest;
   $("rcompsub").textContent = "Current asking rents most like each unit." + (typeof z === "number" ? ` Zillow's typical rent in this area is ${r10(z)}${typeof mk.zori_yoy === "number" ? `, ${mk.zori_yoy >= 0 ? "up" : "down"} ${pct(Math.abs(mk.zori_yoy))} in a year` : ""}.` : "");
   $("tRent").innerHTML = R.units.map(u => `<h3 style="margin-top:14px">${esc(u.name)}</h3><table><thead><tr>${["Address", "Asking rent", "Sq ft", "Bd / ba", "Miles", "Days listed"].map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${(u.comps || []).slice(0, 8).map(k => `<tr><td>${a(k.url, (k.address || "Listing").split(",")[0])}</td><td>${usd(k.rent)}</td><td>${k.sqft ? Math.round(k.sqft).toLocaleString() : "–"}</td><td>${bb(k)}</td><td>${k.dist_mi == null ? "–" : (+k.dist_mi).toFixed(1)}</td><td>${k.days_old ?? "–"}</td></tr>`).join("") || `<tr><td colspan="6">No similar rentals listed nearby: based on area averages.</td></tr>`}</tbody></table>`).join("");
-  const rules = ((st.costs.rent_growth_cap || {}).rules || []).map(r => typeof r === "string" ? esc(r) : `${esc(r.rule || r.name || r.note || "")}${r.rule && r.note ? ": " + esc(r.note) : ""}${safeUrl(r.source) ? ` <a href="${safeUrl(r.source)}" target="_blank" rel="noopener">source</a>` : ""}`).filter(Boolean);
+  const cg = st.costs.rent_growth_cap || {}, src = u => safeUrl(u) ? ` <a href="${safeUrl(u)}" target="_blank" rel="noopener">Source</a>` : "";
+  const rules = (cg.units || []).filter(u => u.why).map(u => `<b>${esc(u.unit)}:</b> ${typeof u.cap_now === "number" ? `rent can rise at most ${pct(u.cap_now)} a year for a sitting tenant. ` : ""}${esc(u.why)}.`)
+    .concat((cg.rules || []).filter(r => r.applies !== "no").map(r => `<b>${esc(r.name)}:</b> ${esc(r.formula || "")}${r.exemptions ? `. Exempt: ${esc(r.exemptions)}` : ""}.${src(r.source)}`.replace("..", ".")));
   const ad = s.adu || {}, warn = [...(s.warnings || []), ...(st.notes || []), ...(v.warnings || []), ...(R.warnings || [])];
   if ((ad.evidence || []).length) warn.unshift(`The listing's words about a second unit: ${ad.evidence.slice(0, 3).map(e => "“" + e + "”").join(", ")}.`);
   const est = Object.entries(s.estimates || {}).filter(e => e[1]).map(([k, x]) => `${k} ${big(typeof x === "number" ? x : x.value)}`);

@@ -25,8 +25,6 @@ import requests
 
 import hedonic as H
 
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36")
 ZHVI = ("https://files.zillowstatic.com/research/public_csvs/zhvi/"
         "{geo}_zhvi_uc_sfrcondo_tier_0.33_0.67_sm_sa_month.csv")
 FAMILY = {"sfr": ["single_family"], "multi": ["multi_family", "duplex_triplex"],
@@ -51,9 +49,22 @@ def has_adu(text):
     return int(bool(ADU.search(t)) and not ADU_NOT.search(t))
 
 
+def _scrape(scrape_property, fam, radius, since):
+    for i in range(3):
+        try:
+            return scrape_property(location="near", listing_type="sold", radius=radius, date_from=since,
+                                   date_to=datetime.now(timezone.utc).strftime("%Y-%m-%d"), property_type=fam,
+                                   extra_property_data=False, parallel=False, limit=3000)
+        except Exception:
+            if i == 2:
+                raise
+            time.sleep(5 * (i + 1))
+
+
 def pull_sold(subject, radius, since, cache_dir):
     """Sold rows of the home's family. Cached per rounded location and day (the cache is never committed)."""
     from homeharvest import scrape_property
+    from homeharvest.core.scrapers.realtor import RealtorScraper
     fam = FAMILY[subject["type"]]
     os.makedirs(cache_dir, exist_ok=True)
     tag = f"sold_{subject['lat']:.3f}_{subject['lon']:.3f}_{radius}_{fam[0]}_{since}_{datetime.now():%Y%m%d}.pkl"
@@ -61,16 +72,14 @@ def pull_sold(subject, radius, since, cache_dir):
     if os.path.exists(p):
         return pd.read_pickle(p)
     d = None
-    for i in range(3):
-        try:
-            d = scrape_property(location=subject["address"], listing_type="sold", radius=radius, date_from=since,
-                                date_to=datetime.now(timezone.utc).strftime("%Y-%m-%d"), property_type=fam,
-                                extra_property_data=False, parallel=False, limit=3000)
-            break
-        except Exception:
-            if i == 2:
-                raise
-            time.sleep(5 * (i + 1))
+    # Search around the coordinates we already verified. Looking the address up again can land on a street of
+    # the same name across the country. Rounded to about 100 m, so the exact home is not sent.
+    here = {"area_type": "address", "centroid": {"lat": round(subject["lat"], 3), "lon": round(subject["lon"], 3)}}
+    lookup, RealtorScraper.handle_location = RealtorScraper.handle_location, lambda self: here
+    try:
+        d = _scrape(scrape_property, fam, radius, since)
+    finally:
+        RealtorScraper.handle_location = lookup
     if d is None or not len(d):
         return pd.DataFrame()
     o = pd.DataFrame({
@@ -87,6 +96,8 @@ def pull_sold(subject, radius, since, cache_dir):
         o["guess"] = ~o.price.gt(0)
         o["price"] = o.price.where(o.price.gt(0), o.list)
     o = o.dropna(subset=["date", "price", "lat", "lon", "sqft"])
+    miles = np.hypot((o.lat - subject["lat"]) * 69.05, (o.lon - subject["lon"]) * 69.05 * math.cos(math.radians(subject["lat"])))
+    o = o[miles <= radius * 1.15 + 0.1]                        # trust the distance, not the search
     o = o.sort_values("date").drop_duplicates(["pid", "date"], keep="last").reset_index(drop=True)
     if len(o):
         o.to_pickle(p)
@@ -231,7 +242,7 @@ def estimate_value(subject, cache_dir="cache", folds=8, asof=None):
     med = d[["beds", "baths", "yb", "lot", "hoa"]].median()
     pick = lambda v, k: float(v) if v not in (None, "") and not (isinstance(v, float) and math.isnan(v)) else float(med[k] if med[k] == med[k] else 0)
     yb = pick(s.get("year_built"), "yb")
-    x = {**{k: float(v) for k, v in flags.items()}, "adu": float(a.get("status") == "existing"), "lsq": math.log(s["sqft"]),
+    x = {**{k: float(v) for k, v in flags.items()}, "adu": float(a.get("status") == "existing" and kind != "multi"), "lsq": math.log(s["sqft"]),
          "beds": pick(s.get("beds"), "beds"), "baths": pick(s.get("baths"), "baths"), "age": min(max(now.year - yb, 0), 100) / 10,
          "new": float(now.year - yb <= 12), "llot": math.log(min(max(pick(s.get("lot"), "lot") or 5000, 1000), 60000)),
          "hoac": min(pick(s.get("hoa_month"), "hoa"), 2500) / 100, "townhouse": float(kind == "townhouse"),
@@ -242,6 +253,8 @@ def estimate_value(subject, cache_dir="cache", folds=8, asof=None):
                 x[k] = float(d[k].mean())
         warn.append("No listing remarks: condition is assumed average for the area.")
     feats = [f for f in features(kind) if d[f].std() > 1e-9]
+    for f in feats:                                            # never extrapolate past what was seen nearby
+        x[f] = float(np.clip(x[f], d[f].min(), d[f].max()))
     w = similarity(d, x)
     scale = float(np.clip(d.dist.median() * NEAR_SCALE, 0.1, 3.0))
     subj = pd.DataFrame([x])
@@ -316,6 +329,8 @@ def estimate_value(subject, cache_dir="cache", folds=8, asof=None):
                             ask_weight=0.6, ask_vs_model=math.exp(g0) - 1, assumed=True)
         warn.append("Too few local sales show both asking and sale price, so the weight given to the asking price is assumed (60%).")
     best = out["blend"] or model
+    if not d.price.min() * 0.5 < best["value"] < d.price.max() * 2:
+        raise ValueError("The nearby sales do not give a believable value for this home. Check the size and type on record.")
     # comps shown: closest in place, size, time; each brought to today and to this home's attributes
     m_now = np.array([H.predict(m, r, r.q)[0] for _, r in d.iterrows()])
     adj = np.exp(y - m_now + H.predict(m, x, x["q"])[0])

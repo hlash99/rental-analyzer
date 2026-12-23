@@ -107,6 +107,19 @@ def _street_canon(s):
     return {"num": num, "pre": pre, "name": name, "suf": suf, "post": post}
 
 
+def _abbr(line):
+    """'1200 Southeast Oak Street' -> '1200 SE Oak St', the spelling the search index knows."""
+    w = line.replace(".", "").split()
+    for i in (1, len(w) - 1):
+        if 0 < i < len(w) and w[i].lower() in DIRS and len(w) > 3:
+            w[i] = DIRS[w[i].lower()].upper()
+    for i in range(len(w) - 1, 1, -1):
+        if w[i].lower() in STRONG:
+            w[i] = STRONG[w[i].lower()].capitalize()
+            break
+    return " ".join(w)
+
+
 def unit_canon(u):
     if u is None or str(u).strip() == "" or str(u).lower() == "nan":
         return ""
@@ -613,12 +626,21 @@ def _pick(cands, want, geo=False):
                       if n == "dir" else n for n in notes], bld
 
 
+def _units(bld):
+    return sorted({str(c["unit"]) for c in bld if c["unit"]}, key=lambda u: (len(u), u))
+
+
+def _need_unit(units):
+    return ResolveError("unit_required", "That address has separately recorded units. Add the unit" +
+                        (f": {', '.join(units[:30])}." if units else " number."), units=units[:200])
+
+
 def _find(rt, want, status):
     tail = ", ".join(x for x in (want.get("city"), " ".join(y for y in (want.get("state"), want.get("zip")) if y)) if x)
-    cands = rt.suggest(f"{want['line']}{' Unit ' + want['unit'] if want.get('unit') else ''}, {tail}")
+    cands = rt.suggest(f"{_abbr(want['line'])}{' Unit ' + want['unit'] if want.get('unit') else ''}, {tail}")
     pid, notes, bld = _pick(cands, want)
     if pid:
-        return pid, notes, None
+        return pid, notes, None, _units(bld)
     # The suggestion index lacks many units and off-market homes: look at every record around the point instead.
     pt, geo = next((c["centroid"] for c in bld if c.get("centroid")), None), None
     if not pt:
@@ -628,18 +650,17 @@ def _find(rt, want, status):
         for miles in (0.05, 0.2):
             pid, notes, b2 = _pick(rt.nearby(pt["lat"], pt["lon"], miles), want, geo=bool(geo))
             if pid:
-                return pid, notes, geo
+                return pid, notes, geo, _units(b2)
             bld = b2 or bld
             if b2:
                 break
     if bld:
-        units = sorted({str(c["unit"]) for c in bld if c["unit"]}, key=lambda u: (len(u), u))
+        units = _units(bld)
         if want.get("unit"):
             raise ResolveError("unit_not_found", f"Found the building, but no unit {want['unit']}. " +
                                (f"Units on record: {', '.join(units[:30])}." if units else
                                 "It is on record as one home: try the address without the unit."), units=units[:200])
-        raise ResolveError("unit_required", "That address has separately recorded units. Add the unit" +
-                           (f": {', '.join(units[:30])}." if units else " number."), units=units[:200])
+        raise _need_unit(units)
     raise ResolveError(
         "not_found", "No home with exactly that address was found on realtor.com (for sale, sold or off market). "
         "Check the house number, street and ZIP code.",
@@ -662,7 +683,7 @@ def resolve(text):
         else:
             h = None
     if h is None:
-        pid, notes, geo = _find(rt, want, status)
+        pid, notes, geo, others = _find(rt, want, status)
         warnings += notes
         h = rt.home(pid)
         if not h:
@@ -671,6 +692,10 @@ def resolve(text):
         if not c or match_address(want, c, geo=True)[0] != "yes":    # last gate: never hand back a different home
             raise ResolveError("mismatch", "The record that came back is for a different address, so it was not used. "
                                            "Paste the listing link or check the address.")
+        if not want.get("unit") and h.get("status") != "for_sale" and len(others) >= 3 \
+                and (h.get("description") or {}).get("type") != "multi_family":
+            raise _need_unit(others)                                 # a stray whole-building record, not a home
+    _twin_listing(rt, h, warnings)
     status["realtor_requests"] = rt.calls
     return normalize(h, kind, in_url, warnings, status, geo)
 
@@ -679,6 +704,34 @@ def _whole_rent(remarks):
     """Rent the listing states for the whole home ('currently rented at $3,900/month')."""
     m = re.search(r"\b(?:current(?:ly)?|existing|in[- ]place|tenants?|leased?)\b[^.$\d]{0,60}\$?\s?(\d{1,2},\d{3}|\d{4,5})\s*(?:/|per |a |each )\s*mo", _norm_text(remarks), re.I)
     return _pos(m.group(1).replace(",", "")) if m else None
+
+
+TWIN_Q = """query GetHomeSearch($coordinates: [Float]!, $radius: String!, $offset: Int!) {
+  homeSearch: home_search(query: { status: [for_sale] nearby: { coordinates: $coordinates radius: $radius } } limit: 50 offset: $offset) {
+    total results { property_id listing_id description { type text } details { category text } } } }"""
+
+
+def _twin_listing(rt, h, warnings):
+    """A house with a second unit is often listed twice (as a house and as a duplex). The other listing's per-unit
+    table (beds, size, rent) is added to this one. One extra request, only for live listings that mention a unit."""
+    xy = ((h.get("location") or {}).get("address") or {}).get("coordinate") or {}
+    d = h.get("description") or {}
+    det = [str(t) for g in (h.get("details") or []) for t in (g.get("text") or [])]
+    if h.get("status") != "for_sale" or not xy.get("lat") or TYPES.get(d.get("type")) not in ("sfr", "multi") \
+            or len(_detail_units(det)) > 1 or detect_adu(d.get("text"), {"type": TYPES.get(d.get("type")), "details": det})["status"] != "existing":
+        return
+    try:
+        q = rt._post(TWIN_Q, {"coordinates": [xy["lon"], xy["lat"]], "radius": "0.02mi", "offset": 0}, "GetHomeSearch")
+    except ResolveError:
+        rt.status["realtor"] = "ok (second-listing check failed)"     # the home itself is already in hand
+        return
+    for x in ((q.get("homeSearch") or {}).get("results") or []):
+        if x.get("property_id") == h.get("property_id") and x.get("listing_id") != h.get("listing_id"):
+            rows = [g for g in (x.get("details") or []) if g.get("category") in ("Multi-Unit Info", "Rental Info")]
+            if rows:
+                h["details"] = (h.get("details") or []) + rows
+                warnings.append("Also listed separately as a multi-unit property: the per-unit facts come from that listing.")
+                return
 
 
 def _detail_num(details, rx):
@@ -785,6 +838,8 @@ def normalize(h, kind="record", in_url=None, warnings=None, status=None, geo=Non
     if active and lp and est and lp < 0.6 * min(e["value"] for e in est):
         warnings.append("The list price is far below outside estimates: it may be an auction, a teaser price or an "
                         "income-restricted (below-market-rate) home.")
+    if len(est) > 1 and max(e["value"] for e in est) > 1.6 * min(e["value"] for e in est):
+        warnings.append("Outside estimates disagree widely, so treat all of them with caution.")
     if remarks and re.search(r"\bBMR\b|below[- ]market[- ]rate|income[- ]restricted|deed[- ]restricted|affordable housing program", remarks, re.I):
         warnings.append("The listing mentions income or resale restrictions: renting it out may not be allowed.")
     return out
@@ -814,17 +869,17 @@ AREA = re.compile(r"\b(?:lower[- ]level|basement|downstairs|ground[- ](?:floor|l
 # name, pattern, needs evidence that somebody can live there
 TERMS = [(n, re.compile(rx, re.I), needs) for n, rx, needs in (
     ("junior", r"\bj[\s\-]?adus?\b|\bjunior (?:adu|accessory dwelling)s?(?: units?)?(?: \(j?adu\))?", False),
-    ("adu", r"\badus?\b|\ba\.d\.u\b|\baccessory (?:dwelling|apartment|living)(?: units?)?(?: \(adus?\))?|\badditional dwelling units?\b|"
+    ("adu", r"\b[ad]?adus?\b|\ba\.d\.u\b|\baccessory (?:dwelling|apartment|living)(?: units?)?(?: \([ad]?adus?\))?|\badditional dwelling units?\b|"
             r"\b(?:secondary|auxiliary) (?:dwelling |living )?(?:unit|residence|home|dwelling)s?\b", False),
     ("guest_house", r"\bguest[\s\-]?(?:houses?|homes?|cottages?|cabins?|casitas?|units?|apartments?)\b|\bcasitas?\b|"
                     r"\bgranny (?:flat|unit|suite|house|quarters?)s?\b|\b(?:back|tiny)[\s\-]houses?\b|\b(?:second|2nd) (?:house|home|residence)\b(?= (?:on|in|at) )", False),
-    ("in_law", r"\b(?:mother[- ]in[- ]law|in[- ]?laws?)(?:'s?|s')?[\s\-]+(?:unit|apartment|flat|studio)s?\b|\bau pair (?:unit|apartment)s?\b", False),
+    ("in_law", r"\b(?:mother[- ]in[- ]law|in[- ]?laws?)(?:'s?|s')?[\s\-]+(?:unit|apartment|flat|studio)s?\b|\bmil (?:unit|apartment|suite|quarters)s?\b|\bau pair (?:unit|apartment)s?\b", False),
     ("garage_conversion", r"\bgarage (?:apartment|studio|unit)s?\b", False),
     ("attached", r"\block[- ]?off\b|\b(?:two|2|three|3) (?:[\w\-]+ )?apartments\b|\b(?:manager|caretaker|nanny|staff|chauffeur)(?:'s|s)? (?:apartment|quarters|unit)s?\b|\b(?:basement|downstairs|lower[- ]level|ground[- ]floor|garden|upstairs|attached|detached|separate|private|studio|walk-?out|rental|income) (?:[\w/\-]+ ){0,2}(?:apartment|dwelling)s?\b", False),
     ("second_unit", r"\b(?:second|2nd|rear|back|front|separate|downstairs|lower|additional|rental|detached|attached|income|illegal|unwarranted|unpermitted|non-?conforming|legal|permitted|bonus|studio) (?:[\w\-]+ ){0,2}units?\b", False),
     ("cottage", r"\b(?:detached|rear|back(?:yard)?|separate|second|additional|bonus) (?:[\w\-/]+[ ,]+){0,4}?cottages?\b|\b(?:two|2|three|3) (?:[\w\-]+ ){0,3}cottages\b|\bcottage in the (?:rear|back)\b|\bgarden cottage\b", True),
     ("carriage", r"\bcarriage (?:house|home)s?\b|\bpool ?house\b|\bdetached (?:[\w\-]+ ){0,2}(?:studio|bungalow|living space|suite)\b", True),
-    ("in_law_suite", r"\b(?:mother[- ]in[- ]law|in[- ]?laws?)(?:'s?|s')?(?:[\s\-]+(?:suite|quarters?|wing|set[- ]?up|space|area|living))s?\b|\bau pair (?:suite|quarters)\b|\b(?:multi-?generational|next[- ]?gen) (?:suite|wing)\b|\bguest/in-law (?:suite|wing)\b", True),
+    ("in_law_suite", r"\b(?:mother[- ]in[- ]law|in[- ]?laws?)(?:'s?|s')?(?:[\s\-]+(?:suite|quarters?|wing|set[- ]?up|space|area|living))s?\b|\bau pair (?:suite|quarters)\b|(?-i:\bMIL\b)|\b(?:multi-?generational|next[- ]?gen) (?:suite|wing)\b|\bguest/in-law (?:suite|wing)\b", True),
     ("guest_suite", r"\bguest[\s\-]?(?:suites?|quarters?|studios?|wings?)\b", True),
     ("garage_conv", r"\b(?:converted|finished) (?:[\w\-]+ ){0,2}garage\b|\bgarage (?:has been |was |is )?(?:fully |legally |permitted )?convert(?:ed)?\b|\bgarage[- ]conversion\b", True),
 )]
@@ -839,7 +894,7 @@ PRE_POT = re.compile(
     r"|\b(?:could|can|may|might|would)" + _W + r"{0,2} (?:be |become |serve |accommodate |support |allow |function |work )[^;:]*"
     r"|\b(?:to be|easily|be) (?:converted|expanded|transformed|turned|made|developed|adapted)\b[^;:]*"
     r"|\b(?:convert|converting|conversion|transform|turn)" + _W + r"{0,7} (?:in)?to" + _W + r"{0,4}"
-    r"|\bzon(?:ed|ing)\b[^;:,]*|\b(?:allows?|permits|allowing)(?: for)?" + _W + r"{0,3}"
+    r"|\ballowable\b[^;:]*|\bzon(?:ed|ing)\b[^;:,]*|\b(?:allows?|permits|allowing)(?: for)?" + _W + r"{0,8}"
     r"|\b(?:perfect|ideal|great|suitable|suited|excellent|prime|primed|ready|candidate|set ?up|plumbed|roughed[- ]in|stubbed)(?: \w+)? (?:for|as)" + _W + r"{0,3}"
     r"|\bopportunit(?:y|ies) (?:for|to)" + _INC + r"[^;:,]*"
     r"|\b(?:explore|exploring|envision|imagine|consider|considering|dream of|proposed|proposals?|eligible|entitled|investigate|contemplat\w+)\b[^;:]*"
@@ -858,7 +913,7 @@ NEG_POST = re.compile(r"^\W*(?:units?\W*)?(?:is |are |was |were )?(?:not (?:incl
 PERMIT_NEG_PRE = re.compile(r"\bnot (?:\w+ )?(?:an? )?(?:approved|legal|permitted)\W*$|\bnot (?:\w+ )?a legal\W*$", re.I)
 OTHERS = re.compile(r"\bneighbors\b|\bneighboring (?:home|propert|lot|house)|\b(?:nearby|other|surrounding|many|several) (?:nearby )?(?:homes|properties|houses|lots|owners)\b|\bdown the street\b|\bnext door\b", re.I)
 SHARED = re.compile(r"\b(?:hoa|amenit(?:y|ies)|clubhouse|community|complex|association|residents|common (?:area|space)s?|concierge|the building|building(?:'s| offers| features| has| includes| itself))\b", re.I)
-PERMIT_NO = re.compile(r"\bun-?permitted\b|\bnon-?permitted\b|\bnot permitted\b|\bwithout (?:the benefit of )?(?:a )?permits?\b|\bno (?:known )?permits?\b|\bunwarranted\b|\billegal\b|"
+PERMIT_NO = re.compile(r"\bun-?permitted\b|\bnon-?permitted\b|\bnot permitted\b|\bwithout (?:\w+ ){0,3}permits?\b|\bno (?:known )?permits?\b|\bunwarranted\b|\billegal\b|"
                        r"\bnot (?:currently |yet |presently )?(?:an? )?(?:approved|legal|legally|recognized)\b|\bnot (?:done |built |completed )?with permits?\b", re.I)
 PERMIT_UNK = re.compile(r"\bpermits? (?:status )?(?:is |are )?unknown\b|\bverify (?:[\w']+ ){0,3}permits?\b|\bunknown permits?\b|\bpermits? (?:not|un)[ -]?verified\b", re.I)
 PERMIT_YES = re.compile(r"\b(?:permitted|legal(?:ized)?|city[- ]approved|warranted)\b|\bwith (?:all |full |city )*permits\b|\bpermits? (?:were |was |are |is )?(?:finaled|finalized|closed|signed off|on file|approv\w+)|\bfinal(?:ed)? permit|\bcertificate of occupancy\b", re.I)
@@ -875,7 +930,7 @@ def _norm_text(t):
     for a, b in (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'), ("\u2013", "-"), ("\u2014", " - "), ("\u00a0", " "),
                  ("&amp;", "&"), ("\u00bd", ".5"), ("\u00b1", " "), ("+/-", " "), ("~", " ")):
         t = t.replace(a, b)
-    t = re.sub(r"\bsq(?:uare)?\.?[\s\-]*(?:feet|foot|ft)\b(?:\.(?=\s+[a-z(]|[,;)/]))?|(?<=\d)[\s\-]*s\.?f\b(?:\.(?=\s+[a-z(]))?|(?<=\d)\s*sqft\b", " sqft", t, flags=re.I)
+    t = re.sub(r"\bsq(?:uare)?\.?[\s\-]*(?:feet|foot|ft)\b(?:\.(?=\s+[a-z(]|[,;)/]))?|(?<=[\d+])[\s\-]*s\.?f\b(?:\.(?=\s+[a-z(]))?|(?<=\d)\s*sqft\b", " sqft", t, flags=re.I)
     t = re.sub(r"(\d)[\s\-]+(?=sqft)", r"\1 ", t)
     t = re.sub(r"\bw/\s*o\b", "without", t, flags=re.I)
     t = re.sub(r"\bw/\s*", "with ", t, flags=re.I)
@@ -1082,6 +1137,8 @@ def _scan_terms(sents, typ):
                 continue
             if name == "attached" and typ == "condo" and not re.search(r"lock", term, re.I):
                 continue
+            if re.search(r"\b(?:Mi|La|El|Las|Los) $", pre) and term[0].isupper():   # "Mi Casita" is a restaurant or a street
+                continue
             if OTHERS.search(s) and not RENTED.search(s):
                 continue
             if typ in ("condo", "townhouse") and SHARED.search(s) and name in ("guest_suite", "guest_house", "attached", "carriage", "in_law_suite", "garage_conv"):
@@ -1134,19 +1191,19 @@ def _scan_terms(sents, typ):
                 grade = 2 if kit else 1
             elif name == "guest_suite":
                 apart = entr or re.search(r"\bdetached\b|\bseparate\b|\babove (?:the |a )?(?:[\w\-]+ )*garage\b", s, re.I)
-                close = KITCHEN.search(lead + tail[:60])
+                close = KITCHEN.search(lead + tail.split(",")[0][:60])
                 grade = 2 if kit and apart else 1 if close or (apart and LIVE.search(full)) else 0
             elif name == "adu" and re.match(r"[- ]style\b", post, re.I):
                 grade = 2 if kit or rented else 1
             elif name == "adu":
                 known = any(sp[k] is not None for k in ("beds", "baths", "sqft")) or kit or rented or entr or hard or done
-                said = re.search(r"\b(?:the|this|its|with|includes?|including|features?|featuring|has|have|plus|boasts?|offers?|and|is|detached|attached)\s+(?:an?\s+|the\s+)?(?:[\w\-/,]+\s+){0,5}$|[&+\d]\W*$", pre, re.I) \
+                said = re.search(r"\b(?:the|this|its|with|includes?|including|features?|featuring|has|have|plus|boasts?|offers?|and|is|detached|attached)\s+(?:an?\s+|the\s+)?(?:[\w\-/,]+\s+){0,5}$|[&+\d(]\W*$", pre, re.I) \
                     or re.match(r"\W*(?:unit )?(?:has|is|was|features?|offers?|includes?|sits|comes|boasts?|with|built|above|in the|located|provides?)\b", post, re.I)
                 grade = 2 if known or said else 1
             elif name == "second_unit":
-                grade = 2 if sp["beds"] is not None or rented or kit or hard else 1
+                grade = 2 if sp["beds"] is not None or rented or kit or hard or re.search(r"\b(?:two|three|four|2|3|4)\W+(?:[\w\-]+\W+){0,2}$", pre, re.I) else 1
             elif name == "attached":
-                grade = 2 if kit or rented or sp["beds"] is not None or sp["baths"] else 1
+                grade = 2 if re.match(r"(?:two|2|three|3)\b", term, re.I) or kit or rented or sp["beds"] is not None or sp["baths"] else 1
             if grade == 0:
                 continue
             if typ == "condo" and name not in ("adu", "junior", "attached"):
@@ -1156,12 +1213,15 @@ def _scan_terms(sents, typ):
                 and not re.search(r"detached (?:[\w\-]+ ){0,3}garage", near, re.I)
             att = re.search(r"\battached\b(?! (?:[\w\-]+ ){0,3}garage)|\bbasement\b|\blower[- ]level\b|\bdownstairs\b|\b(?:above|over) the (?:[\w\-]+ )*garage\b|\bground[- ](?:floor|level)\b|\bconnected\b", near, re.I)
             conv = re.search(r"\bgarage\b[^.]{0,30}\bconver|\bconver\w+ (?:[\w\-]+ ){0,3}garage", s, re.I)
+            det, att = det or term.lower().startswith("dadu"), att or term.lower().startswith("aadu")
             where = "junior" if name == "junior" else "detached" if det or name in ("cottage", "carriage") else "attached" if att or name == "attached" else "?"
             kind = ("junior" if name == "junior" else "garage_conversion" if name in ("garage_conversion", "garage_conv") or conv else
                     "guest_house" if name in ("guest_house", "cottage", "carriage", "guest_suite") else "in_law" if name in ("in_law", "in_law_suite") else
                     where if where != "?" else None)
-            mult = re.search(r"\b(two|three|2|3|both|pair of)\s+(?:[\w\-/,]+ ){0,4}$", pre, re.I)
+            mult = re.search(r"\b(two|three|four|2|3|4|both|pair of)\s+(?:[\w\-/,]+ ){0,4}$", pre, re.I)
             n = (_n(mult.group(1)) if mult and term.lower().endswith("s") else 1) or 1
+            if name == "attached" and re.match(r"(?:two|2|three|3)\b", term, re.I):
+                n = _n(term.split()[0]) or 2
             if name == "cottage" and re.match(r"(?:two|2|three|3)\b", term, re.I):
                 n = max(1, (_n(term.split()[0]) or 2) - 1)            # two cottages = the home plus one
             seen.append({"grade": grade, "kind": kind, "loc": where, "n": n, "sp": sp, "kit": kit, "snip": snip, "name": name})
@@ -1223,6 +1283,7 @@ def detect_adu(remarks, facts=None):
            "potential_more": False, "plans": None, "units": [], "main": None, "total_units": 1, "evidence": [], "confidence": 0.85}
     seen, pot, neg, permit, out["plans"] = _scan_terms(sents, typ)
     tot, tb = _pos(facts.get("sqft")), _pos(facts.get("beds"))
+    seen = [x for x in seen if not (x["name"] in ("cottage", "carriage") and x["n"] == 1 and x["sp"]["beds"] and x["sp"]["beds"] == tb)]
     for x in seen:                                                   # numbers that cannot belong to a second unit
         v = x["sp"]
         if v["sqft"] and (v["sqft"] < 120 or v["sqft"] > 3000 or (tot and v["sqft"] >= 0.9 * tot and v["sqft"] > 1200)):
@@ -1261,7 +1322,7 @@ def detect_adu(remarks, facts=None):
     if not strong and (f_adu or f_guest) and pot and not weak:      # some agents tick the ADU box for mere potential
         out.update(status="unclear", confidence=0.4, evidence=flags + maybe)
         return out
-    if strong or f_adu or f_guest or (f_aux and weak):
+    if strong or f_adu or f_guest or (f_aux and any(x["kit"] for x in weak)):
         by = {}
         for x in strong or weak:
             by.setdefault(x["loc"], []).append(x)
@@ -1303,14 +1364,14 @@ def detect_adu(remarks, facts=None):
         out["permitted"] = False if False in permit else True if True in permit else None
         _main_house(out, sents, facts, text)
         return out
-    if pot:
+    if pot and not any(x["kit"] for x in weak):
         out.update(status="potential", evidence=pot[:4] + [x["snip"] for x in weak[:2]])
         return out
     if weak or f_aux:
         w = weak[0] if weak else {"kind": "attached", "sp": EMPTY, "kit": False}
         out.update(status="unclear", kind=w["kind"], beds=w["sp"]["beds"], baths=w["sp"]["baths"], sqft=w["sp"]["sqft"],
                    rented_for=w["sp"]["rent"], rent_is_estimate=w["sp"]["rent_estimated"], kitchen=True if w["kit"] else None,
-                   confidence=0.5, permitted=False if False in permit else None, evidence=flags + ev[:3])
+                   confidence=0.6 if weak and f_aux else 0.5, permitted=False if False in permit else None, evidence=flags + ev[:3] + maybe[:2])
         return out
     out.update(evidence=[f"denied: {x}" for x in neg[:2]], confidence=0.95 if neg else 0.85)
     if not text:
@@ -1350,17 +1411,22 @@ def _multi(out, text, facts, seen, pot, permit, ev, table, n_fact, sub, n_sub, t
         n += 1
     best = max(units[1:], key=lambda u: (u["beds"] or 0, u["sqft"] or 0)) if len(units) > 1 else None
     out.update(status="existing" if n else "unclear", kind="duplex_unit", total_units=n, count=n - 1 if n else 0, units=units,
-               confidence=0.95 if (n_fact or n_sub or n_table) else 0.8 if n else 0.4)
+               confidence=0.4 if not n else 0.95 if (n_fact or n_sub or n_table) else 0.8)
+    small = units[1] if len(units) == 2 else None
     if n == 2 and adus:                                               # a house plus an ADU, filed as two units
         out["kind"], out["kitchen"] = adus[0]["kind"] or "attached", True if any(x["kit"] for x in adus) else None
         sp = dict(EMPTY)
         for x in adus:
             _merge(sp, x["sp"])
         if units:
-            _merge(sp, min(units, key=lambda u: (u["beds"] if u["beds"] is not None else 99, u["sqft"] or 1e9)))
+            small = min(units, key=lambda u: (u["beds"] if u["beds"] is not None else 99, u["sqft"] or 1e9))
+            _merge(sp, small)
         best = sp
     if best:
         out.update(beds=best["beds"], baths=best["baths"], sqft=best["sqft"], rented_for=best["rent"], rent_is_estimate=best.get("rent_estimated"))
+    if n == 2 and len(units) == 2:                                    # the other unit, for callers that think "house + ADU"
+        o = next(u for u in units if u is not small)
+        out["main"] = {k: o[k] for k in ("beds", "baths", "sqft", "rent")}
     legal = re.search(r"\blegal (?:duplex|triplex|fourplex|two|2|three|3)", text, re.I)
     out["permitted"] = False if False in permit else True if True in permit or legal else None
     if n:                                                             # building size on a 2-4 unit record covers every unit
@@ -1467,6 +1533,9 @@ ADU_CASES = [
     ("Quiet street near parks. New roof in 2021.", {}, dict(status="none")),
     ("Quiet street near parks.", {"details": ["AccessoryDwellingUnit"]}, dict(status="existing", kind=None)),
     ("Unfinished attic could serve as a guest suite or in-law unit down the road.", {}, dict(status="potential")),
+    ("2,100 SF main home plus a 450+ SF DADU behind it.", {"sqft": 2550}, dict(status="existing", kind="detached", sqft=450, included_in_sqft=True)),
+    ("Corner lot allowing up to 3 units and an ADU.", {}, dict(status="potential")),
+    ("Walk to Mi Casita for tacos and to the library.", {}, dict(status="none")),
     ("The lower level offers its own entrance, a bedroom and a full bath.", {}, dict(status="unclear", beds=1, baths=1)),
     ("Finished bonus space downstairs has a private entrance. It includes a bathroom and kitchenette.", {}, dict(status="existing", kind="in_law", kitchen=True)),
     ("Sellers added a 640 sqft Hillside ADU in 2022 on the 7,200 sqft lot; currently rented for $24,000 per year.", {}, dict(status="existing", sqft=640, rented_for=2000)),

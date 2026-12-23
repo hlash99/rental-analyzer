@@ -60,7 +60,7 @@ ASK_TO_SIGNED = {"sfr": 0.98, "townhouse": 0.98, "condo": 0.98, "multi": 0.97, "
 # Detached vs attached: no difference. Oregon DEQ's Portland owner survey (2014, Exhibit P) found the same $800 median
 # for both, and arm's-length attached ADUs a little ABOVE same-size apartments ($872 vs $778). The two cuts below are
 # ASSUMPTIONS; Wegmann & Chapple (2012) found often-unpermitted Bay Area ADUs 19% cheaper, partly from being smaller.
-ADU_KIND = {"detached": 1.0, "attached": 1.0, "garage": 1.0, "jadu": 0.90}
+ADU_KIND = {"detached": 1.0, "attached": 1.0, "garage": 1.0, "jadu": 0.90, "junior": 0.90}      # any other kind = 1.0
 ADU_UNPERMITTED = 0.90
 SQFT_BY_BEDS = {0: 480, 1: 700, 2: 1000, 3: 1450, 4: 2000, 5: 2600, 6: 3200}
 RADII = [1.0, 2.0, 4.0, 8.0, 15.0]
@@ -198,9 +198,9 @@ def _search(lat, lon, radius, types):
             raise RuntimeError(f"{type(e).__name__}")          # message could hold a URL with coordinates
         total = r["total"] or 0
         out += [_slim(p) for p in r["properties"]]
+        time.sleep(0.6)                                       # be gentle; cached searches skip this
         if len(out) >= total or not r["properties"]:
             break
-        time.sleep(0.7)
     return {"total": total, "rows": out, "pulled": dt.date.today().isoformat()}
 
 
@@ -308,7 +308,6 @@ def _pull(lat, lon, cache_dir, status, warnings, want=80):
             best = (r, d, rad, raw["total"])
             if len({x["id"] for x in r}) >= want:
                 break
-            time.sleep(0.4)
         if best:
             rows += best[0]
             for k, v in best[1].items():
@@ -510,7 +509,8 @@ def _round(v):
 
 def estimate_rent(subject, units, cache_dir):
     """See the module docstring. Optional extras: subject["value_estimate"] (whole-property market value; sharpens
-    houses and condos), unit["adu_kind"] ("detached" | "attached" | "garage" | "jadu"), unit["permitted"] (False lowers it)."""
+    houses and condos), unit["kind"] or ["adu_kind"] (only "junior"/"jadu" changes the rent), unit["permitted"] (False lowers it),
+    unit["size_guessed"] (widens the range)."""
     status, warnings = {}, []
     lat, lon = _num(subject.get("lat")), _num(subject.get("lon"))
 
@@ -562,7 +562,7 @@ def estimate_rent(subject, units, cache_dir):
             if typ == "adu":
                 sqft = min(sqft, 1000.0)
             notes.append(f"Size unknown; assumed {int(sqft)} sq ft.")
-        guessed = bool(notes)
+        guessed = bool(notes) or bool(u.get("size_guessed"))
         me = {"typ": "apt" if typ == "adu" else typ, "sqft": sqft, "beds": beds, "adu": int(typ == "adu"),
               "baths": _num(u.get("baths")) or max(1.0, min(beds, 0.5 + beds / 2)), "yb": _num(u.get("year_built")),
               "remodel": int(bool(u.get("remodel")))}
@@ -578,7 +578,7 @@ def estimate_rent(subject, units, cache_dir):
         ask, mult = math.exp(lg), ASK_TO_SIGNED[typ]
         adj = {"asking_to_signed": mult}
         if typ == "adu":
-            k = ADU_KIND.get(str(u.get("adu_kind") or "").lower(), 1.0) * (ADU_UNPERMITTED if u.get("permitted") is False else 1.0)
+            k = ADU_KIND.get(str(u.get("adu_kind") or u.get("kind") or "").lower(), 1.0) * (ADU_UNPERMITTED if u.get("permitted") is False else 1.0)
             adj["adu_kind"] = round(k, 3)
             mult *= k
             hw += 0.03

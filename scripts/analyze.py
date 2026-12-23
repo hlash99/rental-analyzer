@@ -79,40 +79,69 @@ def apply_overrides(s, o):
 
 
 def rental_units(s, adu_on=True):
-    """Split the property into units that would be rented separately, never counting area twice."""
-    a, out = s.get("adu") or {}, []
+    """Split the property into units that would be rented separately, never counting area twice.
+    Unit facts stated in the listing win over an even split."""
+    a, notes = s.get("adu") or {}, []
     remodel = int(bool(re.search(r"remodel|renovat|updated kitchen|rebuilt|newly", s.get("remarks") or "", re.I)))
     n, sq = int(s.get("units") or 1), float(s["sqft"])
     base = dict(year_built=s.get("year_built"), stated_rent=None, remodel=remodel)
-    if s["type"] == "multi" and n > 1:
+    if n > 1 and (s["type"] == "multi" or a.get("kind") == "duplex_unit") and not a.get("by_user"):
+        said = a.get("units") or []
+        said = (said + [{}] * n)[:n]
         beds, baths = float(s.get("beds") or n), float(s.get("baths") or n)
-        spread = [int(beds // n) + (1 if i < beds % n else 0) for i in range(n)]
-        tot = sum(b + 1.5 for b in spread)
-        for i, b in enumerate(spread):
-            out.append(dict(base, name=f"Unit {i + 1}", type="multi", sqft=round(sq * (b + 1.5) / tot), beds=b,
-                            baths=max(1, round(baths / n * 2) / 2)))
-        return out, [f"Unit sizes are an even split of the building's {beds:.0f} bedrooms: check the actual unit mix."]
-    notes, main = [], dict(base, name="Main home", type=s["type"], sqft=sq, beds=s.get("beds"), baths=s.get("baths"))
-    if a.get("status") == "existing" and adu_on:
-        count = max(1, int(a.get("count") or 1))
-        asq, guess = a.get("sqft"), False
+        known = sum(u.get("beds") or 0 for u in said)
+        todo = [i for i, u in enumerate(said) if u.get("beds") is None]
+        left = max(0, beds - known)
+        nb = [u.get("beds") for u in said]
+        for j, i in enumerate(todo):
+            nb[i] = int(left // len(todo)) + (1 if j < left % len(todo) else 0)
+        open_ = [i for i, u in enumerate(said) if not u.get("sqft")]
+        area = max(350.0 * len(open_), sq - sum(u.get("sqft") or 0 for u in said))
+        share = sum(nb[i] + 1.5 for i in open_) or 1
+        out = [dict(base, name=f"Unit {i + 1}", type="multi", beds=nb[i], baths=u.get("baths") or max(1, round(baths / n * 2) / 2),
+                    sqft=u.get("sqft") or round(area * (nb[i] + 1.5) / share), stated_rent=u.get("rent")) for i, u in enumerate(said)]
+        if todo or open_:
+            notes.append("The listing does not give every unit's size, so part of the split is an estimate. Check the actual unit mix.")
+        return out, notes
+    main = dict(base, name="Main home", type=s["type"], sqft=sq, beds=s.get("beds"), baths=s.get("baths"))
+    if a.get("status") != "existing" or not adu_on:
+        return [main], notes
+    count, said, stated = max(1, int(a.get("count") or 1)), a.get("units") or [], a.get("main") or {}
+    said = said if len(said) == count and not a.get("by_user") else [a] * count
+    adus = []
+    for i, u in enumerate(said):
+        asq, guess = u.get("sqft") or a.get("sqft"), False
         if not asq:
-            asq, guess = min(500.0, sq * 0.3), True
+            asq, guess = float(min(500 if (u.get("beds") or 0) < 2 else 750, sq * 0.35)), True
             notes.append(f"The ADU's size is not stated: assumed {asq:.0f} sq ft.")
-        abeds = a.get("beds") if a.get("beds") is not None else (0 if asq < 380 else 1 if asq < 750 else 2)
-        abath = a.get("baths") or 1
-        inc = a.get("included_in_sqft")
-        if inc is not False and sq - asq * count >= 500:       # unknown: assume the total already contains it
-            main["sqft"] = sq - asq * count
-            if inc is None:
-                notes.append("Unclear whether the listed size includes the ADU: assumed it does, which gives the lower rent.")
-            for k, v, least in (("beds", abeds, 1), ("baths", abath, 1)):
-                if main[k]:
-                    main[k] = max(least, float(main[k]) - v * count)
-        for i in range(count):
-            out.append(dict(base, name="ADU" if count == 1 else f"ADU {i + 1}", type="adu", sqft=asq, beds=abeds, baths=abath,
-                            stated_rent=a.get("rented_for"), kind=a.get("kind"), size_guessed=guess))
-    return [main] + out, notes
+        bd = u.get("beds") if u.get("beds") is not None else (0 if asq < 380 else 1 if asq < 750 else 2)
+        adus.append(dict(base, name="ADU" if count == 1 else f"ADU {i + 1}", type="adu", sqft=asq, beds=bd, baths=u.get("baths") or 1,
+                         stated_rent=u.get("rent", a.get("rented_for")), kind=u.get("kind") or a.get("kind"), permitted=a.get("permitted"), size_guessed=guess))
+    inc, taken = a.get("included_in_sqft"), sum(u["sqft"] for u in adus)
+    main["stated_rent"] = stated.get("rent")
+    if stated.get("sqft"):
+        main["sqft"] = stated["sqft"]
+    elif inc is not False and sq - taken >= 500:               # unknown: assume the total already contains it
+        main["sqft"] = sq - taken
+        if inc is None:
+            notes.append("Unclear whether the listed size includes the ADU: assumed it does, which gives the lower rent.")
+    in_beds = a.get("included_in_beds")
+    in_beds = (inc is not False) if in_beds is None else in_beds
+    for k in ("beds", "baths"):
+        if stated.get(k):
+            main[k] = stated[k]
+        elif main[k] and in_beds:
+            main[k] = max(1, float(main[k]) - sum(u[k] for u in adus))
+    return [main] + adus, notes
+
+
+CAPPED = r"MOHCD|below[- ]market[- ]rate|\bBMR\b|resale (?:control|restriction)|affordable housing program"
+FLAGS = [(r"tenant[- ]occupied|tenants? in place|currently (?:rented|leased|tenant)|do not disturb|occupied by tenant",
+          "A tenant seems to live here. Their lease and local rent rules may hold the rent below these figures."),
+         (r"tenancy[- ]in[- ]common|\bTIC\b", "Sold as a tenancy in common: loans are harder to get and cost more."),
+         (r"cash only|cash offers? only|as[- ]is\b.{0,40}cash", "The seller may want cash only."),
+         (r"probate|court confirmation|auction", "Sold by a court, estate or auction: the final price can be bid up."),
+         (r"foundation (?:issue|problem|repair)|red[- ]tag|fire damage|uninhabitable|unpermitted|without permits?|not permitted", "The listing mentions a repair or permit problem.")]
 
 
 def find(st):
@@ -125,6 +154,7 @@ def find(st):
     apply_overrides(s, st["request"].get("overrides") or {})
     if not s.get("sqft"):
         raise ValueError("No living area is on record. Add the square footage under “Correct the facts” and run it again.")
+    st["notes"] += [msg for rx, msg in FLAGS if re.search(rx, s.get("remarks") or "", re.I)]
     st["subject"] = s
 
 
@@ -136,12 +166,17 @@ def value(st):
         s["sqft"] = float(s["sqft"]) + 0.6 * float(a["sqft"]) * max(1, int(a.get("count") or 1))
         s["adu"] = dict(a, status="counted")
         st["notes"].append("The ADU is outside the listed size: the sale model counts its area at 60% (an assumption).")
-    st["value"] = V.estimate_value(s, CACHE)
+    v = st["value"] = V.estimate_value(s, CACHE)
+    if re.search(CAPPED, s.get("remarks") or "", re.I) and s.get("list_price"):
+        p = float(s["list_price"])                             # the program sets the price, not the market
+        v.update(value=p, low=p * 0.97, high=p * 1.03, confidence="low", capped=True, blend=None, median_miss=None)
+        v["warnings"] = ["This home is in a price-restricted program: its price is set by the program, and investors usually cannot buy or rent it out."]
 
 
 def rent(st):
     import rent as R
-    s = st["subject"]
+    s = dict(st["subject"])
+    s["value_estimate"] = st["value"]["value"]
     units, notes = rental_units(s)
     st["notes"] += notes
     st["rent"] = R.estimate_rent(s, units, CACHE)
@@ -163,7 +198,7 @@ def summary(st):
     rents = [u.get("rent") or 0 for u in r.get("units", [])]
     return dict(id=st["job"], ts=st["ts"], address=s.get("address"), city=s.get("city"), ask=s.get("list_price"), status=s.get("status"),
                 photo=(s.get("photos") or [None])[0], value=v.get("value"), rent=sum(rents) or None,
-                adu=(s.get("adu") or {}).get("status") == "existing", error=st.get("error"), hub=st.get("hub"))
+                adu=any(u["type"] == "adu" for u in st.get("units") or []), error=st.get("error"), hub=st.get("hub"))
 
 
 def seal():
@@ -238,7 +273,7 @@ def main(stage):
         {"find": find, "value": value, "rent": rent, "costs": costs}[stage](st)
     except Exception as e:
         # ValueError texts are written for the reader; anything else gets a plain sentence
-        st["error"] = str(e) if isinstance(e, (ValueError, LookupError)) and str(e) else f"The “{stage}” step failed ({type(e).__name__}). Try again in a few minutes."
+        st["error"] = getattr(e, "user_message", None) or str(e) if hasattr(e, "user_message") or (isinstance(e, ValueError) and str(e)) else f"The “{stage}” step failed ({type(e).__name__}). Try again in a few minutes."
         if os.environ.get("DEBUG"):
             raise
         print(f"::warning::{stage} failed: {type(e).__name__}")
